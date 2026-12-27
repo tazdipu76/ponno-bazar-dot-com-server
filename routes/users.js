@@ -1,23 +1,22 @@
 import { Router } from "express";
 import { ObjectId } from "mongodb";
-import { authenticateJWT, requireAdmin } from "../lib/auth.js";
+import { authenticateJWT, requireAdmin, requireSeller } from "../lib/auth.js";
 import { getDb } from "../lib/db.js";
-import { asyncHandler, escapeRegex, isPremiumActive, normalizeUser, pagination, pageMeta, userFilter } from "../lib/helpers.js";
+import { asyncHandler, escapeRegex, normalizeUser, pagination, pageMeta, userFilter } from "../lib/helpers.js";
 
 const router = Router();
 
-export async function vendorInfo(db, vendorId) {
-  if (!vendorId) return null;
-  const u = await db.collection("user").findOne(userFilter(vendorId));
+export async function sellerInfo(db, sellerId) {
+  if (!sellerId) return null;
+  const u = await db.collection("user").findOne(userFilter(sellerId));
   if (!u) return null;
   return {
     id: String(u._id),
     name: u.name || "",
-    businessName: u.businessName || "",
-    image: u.image || "",
-    // Computed from current subscription state (incl. legacy Lifetime), so
-    // featured ordering never relies on a stale per-item snapshot.
-    isPremium: isPremiumActive(u),
+    businessName: u.businessName || null,
+    businessDescription: u.businessDescription || null,
+    image: u.image || null,
+    sellerStatus: u.sellerStatus || null,
   };
 }
 
@@ -25,13 +24,18 @@ router.get("/me", authenticateJWT, asyncHandler(async (req, res) => {
   res.json({ user: req.user });
 }));
 
-// Whitelisted profile update: role / subscription / blocked can NEVER be changed here.
+// Whitelisted profile update: role / sellerStatus / blocked can NEVER be changed here.
 router.patch("/me", authenticateJWT, asyncHandler(async (req, res) => {
   const allowed = {};
   if (typeof req.body?.name === "string" && req.body.name.trim()) allowed.name = req.body.name.trim().slice(0, 100);
-  if (typeof req.body?.image === "string") allowed.image = req.body.image;
-  if (req.user.role === "vendor" && typeof req.body?.businessName === "string") {
+  if (typeof req.body?.image === "string" || req.body.image === null) allowed.image = req.body.image;
+  if (typeof req.body?.phone === "string" || req.body.phone === null) allowed.phone = req.body.phone ? req.body.phone.trim().slice(0, 30) : null;
+  if (typeof req.body?.address === "string" || req.body.address === null) allowed.address = req.body.address ? req.body.address.trim().slice(0, 200) : null;
+  if (req.user.role === "seller" && typeof req.body?.businessName === "string") {
     allowed.businessName = req.body.businessName.trim().slice(0, 120);
+  }
+  if (req.user.role === "seller" && typeof req.body?.businessDescription === "string") {
+    allowed.businessDescription = req.body.businessDescription.trim().slice(0, 500);
   }
   if (!Object.keys(allowed).length) return res.status(400).json({ error: "No updatable fields provided" });
   allowed.updatedAt = new Date();
@@ -41,12 +45,53 @@ router.patch("/me", authenticateJWT, asyncHandler(async (req, res) => {
   res.json({ user: fresh });
 }));
 
-// Admin: list/search/filter users + block/unblock (optional assignment feature, implemented).
+// Seller: apply to become a seller (pending approval). Creates/updates a seller application.
+router.post("/seller-application", authenticateJWT, asyncHandler(async (req, res) => {
+  const { businessName, businessDescription, nidOrDocument } = req.body || {};
+  if (!String(businessName || "").trim() || !String(businessDescription || "").trim()) {
+    return res.status(400).json({ error: "Business name and description are required" });
+  }
+  const db = await getDb();
+  const existing = await db.collection("sellerApplications").findOne({ userId: req.userId });
+  if (existing) {
+    return res.status(409).json({ error: "A seller application already exists for this account" });
+  }
+  const now = new Date();
+  const doc = {
+    userId: req.userId,
+    businessName: String(businessName).trim(),
+    businessDescription: String(businessDescription).trim(),
+    nidOrDocument: String(nidOrDocument || "").trim() || null,
+    status: "pending",
+    reviewedBy: null,
+    reviewedAt: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+  const result = await db.collection("sellerApplications").insertOne(doc);
+  // Mark user as seller with pending status
+  await db.collection("user").updateOne(
+    userFilter(req.userId),
+    { $set: { role: "seller", sellerStatus: "pending", updatedAt: now } },
+  );
+  res.status(201).json({ application: { ...doc, _id: result.insertedId } });
+}));
+
+// Seller: get own application status
+router.get("/seller-application", authenticateJWT, asyncHandler(async (req, res) => {
+  const db = await getDb();
+  const app = await db.collection("sellerApplications").findOne({ userId: req.userId });
+  if (!app) return res.status(404).json({ error: "No seller application found" });
+  res.json({ application: app });
+}));
+
+// Admin: list/search/filter users + block/unblock.
 router.get("/admin/list", authenticateJWT, requireAdmin, asyncHandler(async (req, res) => {
   const db = await getDb();
   const { page, limit, skip } = pagination(req.query);
   const filter = {};
   if (req.query.role) filter.role = req.query.role;
+  if (req.query.sellerStatus) filter.sellerStatus = req.query.sellerStatus;
   if (req.query.search) {
     const rx = new RegExp(escapeRegex(req.query.search), "i");
     filter.$or = [{ name: rx }, { email: rx }];
@@ -75,8 +120,6 @@ router.patch("/admin/:id/block", authenticateJWT, requireAdmin, asyncHandler(asy
   );
   if (!r.matchedCount) return res.status(404).json({ error: "User not found" });
   if (isBlocked) {
-    // Invalidate existing Better Auth sessions (both id representations)
-    // so a blocked user cannot keep using an already-issued session.
     const targetId = String(req.params.id);
     const userIdValues = ObjectId.isValid(targetId)
       ? [targetId, new ObjectId(targetId)]
@@ -87,6 +130,25 @@ router.patch("/admin/:id/block", authenticateJWT, requireAdmin, asyncHandler(asy
       .catch(() => {});
   }
   res.json({ message: isBlocked ? "User blocked" : "User unblocked" });
+}));
+
+// Admin: promote a user to seller
+router.patch("/admin/:id/role", authenticateJWT, requireAdmin, asyncHandler(async (req, res) => {
+  const { role } = req.body || {};
+  if (!["user", "seller", "admin"].includes(role)) {
+    return res.status(400).json({ error: "Invalid role" });
+  }
+  const db = await getDb();
+  const updates = { role, updatedAt: new Date() };
+  if (role === "seller") {
+    updates.sellerStatus = "pending";
+  }
+  const r = await db.collection("user").updateOne(
+    userFilter(req.params.id),
+    { $set: updates },
+  );
+  if (!r.matchedCount) return res.status(404).json({ error: "User not found" });
+  res.json({ message: `User role updated to ${role}` });
 }));
 
 export default router;

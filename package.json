@@ -1,7 +1,7 @@
 {
-  "name": "pizzahub-server",
+  "name": "ponno-bazar-server",
   "version": "1.0.0",
-  "description": "PizzaHub Express backend for JWT/JWKS verification, menu, orders, Stripe webhooks, and ImgBB uploads",
+  "description": "Ponno-Bazar.com Express backend - marketplace API, JWT/JWKS, Stripe Checkout verification (no webhooks), Gemini assistant",
   "main": "index.js",
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
