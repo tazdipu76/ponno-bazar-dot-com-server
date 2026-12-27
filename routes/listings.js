@@ -45,7 +45,8 @@ router.get("/", asyncHandler(async (req, res) => {
 }));
 
 // Public: get one listing by ID
-router.get("/:id", asyncHandler(async (req, res) => {
+router.get("/:id", asyncHandler(async (req, res, next) => {
+  if (req.params.id === "mine" || req.params.id === "admin") return next();
   const objectId = parseObjectId(req.params.id);
   if (!objectId) return res.status(400).json({ error: "Invalid listing ID" });
   const db = await getDb();
