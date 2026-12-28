@@ -2,12 +2,38 @@ import { Router } from "express";
 import { ObjectId } from "mongodb";
 import { authenticateJWT, requireSeller, requireApprovedSeller, requireAdmin } from "../lib/auth.js";
 import { getDb } from "../lib/db.js";
-import { asyncHandler, escapeRegex, pagination, pageMeta, parseObjectId, sellerInfo } from "../lib/helpers.js";
-import { imageUpload, uploadToImgBB } from "../lib/imgbb.js";
+import { asyncHandler, escapeRegex, notify, pagination, pageMeta, parseObjectId, sellerInfo, userFilter } from "../lib/helpers.js";
+import { imageUpload, uploadErrorResponse, uploadToImgBB } from "../lib/imgbb.js";
+import { moderateText } from "../lib/moderation.js";
 
 const router = Router();
 const LISTING_CONDITIONS = new Set(["new", "like-new", "used", "refurbished"]);
 const LISTING_STATUSES = new Set(["pending", "approved", "rejected", "sold", "active"]);
+const MAX_NEW_IMAGES = 5;
+
+// Image URL option (alternative to ImgBB file upload): collect imageUrl /
+// imageUrls multipart fields and validate each as a credential-free http(s)
+// URL. Returns { urls } or { error } — never trusts raw client input.
+function parseImageUrls(body) {
+  const raw = [];
+  if (typeof body?.imageUrl === "string" && body.imageUrl.trim()) raw.push(body.imageUrl.trim());
+  const multi = body?.imageUrls;
+  if (Array.isArray(multi)) raw.push(...multi.map((v) => String(v).trim()).filter(Boolean));
+  else if (typeof multi === "string" && multi.trim()) raw.push(multi.trim());
+  if (raw.length > MAX_NEW_IMAGES) return { error: `You can add up to ${MAX_NEW_IMAGES} image URLs` };
+  for (const u of raw) {
+    if (u.length > 2048) return { error: "An image URL is too long" };
+    try {
+      const parsed = new URL(u);
+      if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.username || parsed.password) {
+        return { error: "Image URLs must be valid http(s) links without credentials" };
+      }
+    } catch {
+      return { error: "Invalid image URL" };
+    }
+  }
+  return { urls: raw };
+}
 
 // --- Public: browse approved/active listings ---
 router.get("/", asyncHandler(async (req, res) => {
@@ -70,16 +96,41 @@ router.post("/", authenticateJWT, requireApprovedSeller, imageUpload.array("imag
   if (Number.isNaN(parsedPrice) || parsedPrice <= 0) return res.status(400).json({ error: "Valid price is required" });
   if (!String(location || "").trim()) return res.status(400).json({ error: "Location is required" });
 
+  // Content moderation on seller text (title/description). BLOCK-level
+  // abuse/harassment/threats are rejected; WARN/REVIEW still go through the
+  // normal admin pending-approval queue. Normal product text is unaffected.
+  const mod = moderateText(`${title}\n${description}`);
+  if (mod.action === "BLOCK") {
+    return res.status(400).json({
+      error: mod.message,
+      moderation: { category: mod.category, action: mod.action },
+    });
+  }
+
   const db = await getDb();
   // Verify category exists
   const cat = await db.collection("categories").findOne({ name: String(categoryId).trim() });
   if (!cat) return res.status(400).json({ error: "Invalid category" });
 
-  const imageUrls = [];
-  for (const file of (req.files || [])) {
-    const url = await uploadToImgBB(file);
-    imageUrls.push(url);
+  // Image source: uploaded files (ImgBB) and/or validated external URLs.
+  // The frontend sends only one source; combined total is capped regardless.
+  const parsedUrls = parseImageUrls(req.body);
+  if (parsedUrls.error) return res.status(400).json({ error: parsedUrls.error });
+  if ((req.files?.length || 0) + parsedUrls.urls.length > MAX_NEW_IMAGES) {
+    return res.status(400).json({ error: `You can add up to ${MAX_NEW_IMAGES} images` });
   }
+
+  const imageUrls = [];
+  try {
+    for (const file of (req.files || [])) {
+      const url = await uploadToImgBB(file);
+      imageUrls.push(url);
+    }
+  } catch (err) {
+    const { status, error } = uploadErrorResponse(err);
+    return res.status(status).json({ error });
+  }
+  imageUrls.push(...parsedUrls.urls);
 
   const now = new Date();
   const doc = {
@@ -135,17 +186,46 @@ router.patch("/mine/:id", authenticateJWT, requireSeller, imageUpload.array("ima
   if (req.body.condition && LISTING_CONDITIONS.has(req.body.condition)) updates.condition = req.body.condition;
   if (req.body.price !== undefined && Number(req.body.price) > 0) updates.price = Number(req.body.price);
   if (typeof req.body.location === "string" && req.body.location.trim()) updates.location = req.body.location.trim();
+  // Seller self-promotion toggle (featured); admin feature toggle remains separate.
+  if (typeof req.body.isFeatured === "boolean") updates.isFeatured = req.body.isFeatured;
+  else if (typeof req.body.isFeatured === "string") updates.isFeatured = req.body.isFeatured === "true";
   if (req.body.categoryId) {
     const cat = await db.collection("categories").findOne({ name: String(req.body.categoryId).trim() });
     if (cat) { updates.categoryId = String(cat._id); updates.categoryName = cat.name; }
   }
 
-  // Handle new image uploads: append to existing images
-  if (req.files && req.files.length) {
-    const newUrls = [];
-    for (const file of req.files) {
-      newUrls.push(await uploadToImgBB(file));
+  // Moderation on the resulting title+description when either is edited.
+  if (updates.title !== undefined || updates.description !== undefined) {
+    const mod = moderateText(`${updates.title ?? item.title ?? ""}\n${updates.description ?? item.description ?? ""}`);
+    if (mod.action === "BLOCK") {
+      return res.status(400).json({
+        error: mod.message,
+        moderation: { category: mod.category, action: mod.action },
+      });
     }
+  }
+
+  // Handle new images (uploads and/or validated external URLs): append.
+  const parsedUrls = parseImageUrls(req.body);
+  if (parsedUrls.error) return res.status(400).json({ error: parsedUrls.error });
+  const newCount = (req.files?.length || 0) + parsedUrls.urls.length;
+  if (newCount > MAX_NEW_IMAGES) {
+    return res.status(400).json({ error: `You can add up to ${MAX_NEW_IMAGES} images at a time` });
+  }
+  if ((item.images?.length || 0) + newCount > 10) {
+    return res.status(400).json({ error: "A listing can have at most 10 images" });
+  }
+  if (newCount) {
+    const newUrls = [];
+    try {
+      for (const file of (req.files || [])) {
+        newUrls.push(await uploadToImgBB(file));
+      }
+    } catch (err) {
+      const { status, error } = uploadErrorResponse(err);
+      return res.status(status).json({ error });
+    }
+    newUrls.push(...parsedUrls.urls);
     updates.images = [...(item.images || []), ...newUrls];
   }
 
@@ -181,6 +261,7 @@ router.get("/admin/all", authenticateJWT, requireAdmin, asyncHandler(async (req,
     query.$or = [{ title: rx }, { description: rx }];
   }
   if (req.query.categoryId) query.categoryId = String(req.query.categoryId);
+  if (req.query.sellerId) query.sellerId = String(req.query.sellerId);
   const total = await db.collection("listings").countDocuments(query);
   const items = await db.collection("listings").find(query).sort({ createdAt: -1 }).skip(skip).limit(limit).toArray();
   res.json({ listings: items, ...pageMeta(total, page, limit) });
@@ -196,9 +277,21 @@ router.patch("/admin/:id", authenticateJWT, requireAdmin, asyncHandler(async (re
   if (typeof req.body.isActive === "boolean") updates.isActive = req.body.isActive;
   if (typeof req.body.isFeatured === "boolean") updates.isFeatured = req.body.isFeatured;
   if (Object.keys(updates).length === 1) return res.status(400).json({ error: "Nothing to update" });
+  const before = await db.collection("listings").findOne({ _id: objectId });
   const r = await db.collection("listings").updateOne({ _id: objectId }, { $set: updates });
   if (!r.matchedCount) return res.status(404).json({ error: "Listing not found" });
-  res.json({ message: "Listing updated" });
+  // Return the authoritative post-update listing so the admin UI can render
+  // the real backend status (e.g. hide Approve once status === "approved").
+  const listing = await db.collection("listings").findOne({ _id: objectId });
+  // Notify the seller on approve/reject transitions.
+  if (before && updates.status && updates.status !== before.status &&
+      (updates.status === "approved" || updates.status === "rejected")) {
+    await notify(db, before.sellerId, "listing_status",
+      `Listing ${updates.status}`,
+      `Your listing "${before.title}" was ${updates.status} by the admin.`,
+      "/dashboard/seller/listings");
+  }
+  res.json({ message: "Listing updated", listing });
 }));
 
 // Admin: delete a listing
@@ -209,6 +302,63 @@ router.delete("/admin/:id", authenticateJWT, requireAdmin, asyncHandler(async (r
   const r = await db.collection("listings").deleteOne({ _id: objectId });
   if (!r.deletedCount) return res.status(404).json({ error: "Listing not found" });
   res.json({ message: "Listing deleted" });
+}));
+
+// ---- Buyer↔seller listing messages (polling-based; participants only) ----
+router.post("/:id/messages", authenticateJWT, asyncHandler(async (req, res) => {
+  const objectId = parseObjectId(req.params.id);
+  if (!objectId) return res.status(400).json({ error: "Invalid ID" });
+  const body = String(req.body?.body || "").trim().slice(0, 1000);
+  if (!body) return res.status(400).json({ error: "Message is required" });
+  const mod = moderateText(body);
+  if (mod.action === "BLOCK") {
+    return res.status(400).json({ error: mod.message, moderation: { category: mod.category, action: mod.action } });
+  }
+  const db = await getDb();
+  const listing = await db.collection("listings").findOne({ _id: objectId });
+  if (!listing) return res.status(404).json({ error: "Listing not found" });
+  const isSeller = String(listing.sellerId) === req.userId;
+  if (!isSeller && listing.status !== "approved") return res.status(404).json({ error: "Listing not found" });
+  let buyerId = req.userId;
+  if (isSeller) {
+    buyerId = String(req.body?.buyerId || "").trim();
+    if (!buyerId || buyerId === req.userId) return res.status(400).json({ error: "buyerId is required when replying as seller" });
+    const buyer = await db.collection("user").findOne(userFilter(buyerId));
+    if (!buyer) return res.status(400).json({ error: "Invalid buyerId" });
+    buyerId = String(buyer._id);
+  }
+  const doc = {
+    listingId: String(objectId), buyerId, sellerId: String(listing.sellerId),
+    senderId: req.userId, senderRole: isSeller ? "seller" : "buyer",
+    body, createdAt: new Date(),
+  };
+  const r = await db.collection("listingMessages").insertOne(doc);
+  const otherId = isSeller ? buyerId : String(listing.sellerId);
+  await notify(db, otherId, "listing_message", "New message about your listing",
+    `You have a new message about "${listing.title}".`, `/listings/${objectId}`);
+  res.status(201).json({ message: { ...doc, _id: r.insertedId } });
+}));
+
+router.get("/:id/messages", authenticateJWT, asyncHandler(async (req, res) => {
+  const objectId = parseObjectId(req.params.id);
+  if (!objectId) return res.status(400).json({ error: "Invalid ID" });
+  const db = await getDb();
+  const listing = await db.collection("listings").findOne({ _id: objectId });
+  if (!listing) return res.status(404).json({ error: "Listing not found" });
+  const isSeller = String(listing.sellerId) === req.userId;
+  if (!isSeller && listing.status !== "approved") return res.status(404).json({ error: "Listing not found" });
+  if (isSeller && !req.query.buyerId) {
+    // Seller inbox summary: one latest message per buyer thread.
+    const msgs = await db.collection("listingMessages")
+      .find({ listingId: String(objectId) }).sort({ createdAt: -1 }).limit(200).toArray();
+    const seen = new Map();
+    for (const m of msgs) if (!seen.has(m.buyerId)) seen.set(m.buyerId, m);
+    return res.json({ threads: [...seen.values()] });
+  }
+  const buyerId = isSeller ? String(req.query.buyerId) : req.userId;
+  const messages = await db.collection("listingMessages")
+    .find({ listingId: String(objectId), buyerId }).sort({ createdAt: 1 }).limit(200).toArray();
+  res.json({ messages });
 }));
 
 export default router;
