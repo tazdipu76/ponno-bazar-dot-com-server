@@ -26,6 +26,7 @@
     "jose": "^6.3.1",
     "mongodb": "^7.10.0",
     "multer": "^2.5.0",
+    "nodemailer": "^11.4.1",
     "stripe": "^23.4.0"
   },
   "devDependencies": {
