@@ -52,9 +52,18 @@ router.post("/seller-application", authenticateJWT, asyncHandler(async (req, res
     return res.status(400).json({ error: "Business name and description are required" });
   }
   const db = await getDb();
-  const existing = await db.collection("sellerApplications").findOne({ userId: req.userId });
-  if (existing) {
-    return res.status(409).json({ error: "A seller application already exists for this account" });
+  // Lifecycle: only the LATEST application blocks reapplying, and only while
+  // it is pending or approved. A rejected application may be followed by a
+  // brand-new pending application; the rejected record is kept as history.
+  const latest = await db.collection("sellerApplications").findOne(
+    { userId: req.userId },
+    { sort: { createdAt: -1 } },
+  );
+  if (latest?.status === "pending") {
+    return res.status(409).json({ error: "You already have a pending seller application" });
+  }
+  if (latest?.status === "approved" || req.user.sellerStatus === "approved") {
+    return res.status(409).json({ error: "Your seller account is already approved" });
   }
   const now = new Date();
   const doc = {
@@ -68,7 +77,14 @@ router.post("/seller-application", authenticateJWT, asyncHandler(async (req, res
     createdAt: now,
     updatedAt: now,
   };
-  const result = await db.collection("sellerApplications").insertOne(doc);
+  let result;
+  try {
+    result = await db.collection("sellerApplications").insertOne(doc);
+  } catch (e) {
+    // Partial unique index ({userId,status:"pending"}) catches repeat/racing submits.
+    if (e?.code === 11000) return res.status(409).json({ error: "You already have a pending seller application" });
+    throw e;
+  }
   // Mark user as seller with pending status
   await db.collection("user").updateOne(
     userFilter(req.userId),
@@ -77,12 +93,13 @@ router.post("/seller-application", authenticateJWT, asyncHandler(async (req, res
   res.status(201).json({ application: { ...doc, _id: result.insertedId } });
 }));
 
-// Seller: get own application status
+// Seller: get own application status (latest) + full history, newest first
 router.get("/seller-application", authenticateJWT, asyncHandler(async (req, res) => {
   const db = await getDb();
-  const app = await db.collection("sellerApplications").findOne({ userId: req.userId });
-  if (!app) return res.status(404).json({ error: "No seller application found" });
-  res.json({ application: app });
+  const applications = await db.collection("sellerApplications")
+    .find({ userId: req.userId }).sort({ createdAt: -1 }).toArray();
+  if (!applications.length) return res.status(404).json({ error: "No seller application found" });
+  res.json({ application: applications[0], applications });
 }));
 
 // Admin: list/search/filter users + block/unblock.
