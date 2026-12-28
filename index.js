@@ -71,8 +71,12 @@ app.use("/api", uploadsRouter);
 
 app.use((req, res) => res.status(404).json({ error: "Route not found" }));
 app.use((err, _req, res, _next) => {
+  const isStripeError = typeof err.type === "string" && err.type.startsWith("Stripe");
   const status = err.status || (err.name === "MulterError" ? 400 : 500);
-  if (status >= 500) console.error(err.message);
+  if (status >= 500) {
+    // Log type/code/message only — never keys, tokens, or stack traces to clients.
+    console.error(isStripeError ? `Stripe error (${err.type}/${err.code || "-"}): ${err.message}` : err.message);
+  }
   res.status(status).json({ error: status >= 500 ? "Internal server error" : err.message });
 });
 
