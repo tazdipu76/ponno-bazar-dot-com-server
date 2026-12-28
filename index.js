@@ -28,7 +28,22 @@ app.use(cors({
 
 // No Stripe webhooks for Ponno-Bazar.com — verification is via POST /api/payments/verify only.
 app.use(express.json({ limit: "1mb" }));
-app.use("/api", rateLimit({ windowMs: 15 * 60 * 1000, max: 300, standardHeaders: true, legacyHeaders: false }));
+// Tiered rate limiting (was: one global 300/15min bucket for every /api call).
+// A single shared bucket let read-heavy dashboard browsing (plus per-keystroke
+// search and a client render loop) exhaust the allowance and 429 even
+// authentication itself. Tiers keep protection where it matters while
+// legitimate read traffic gets a generous allowance:
+const rateLimitMessage = { error: "Too many requests. Please wait a moment and try again." };
+const readLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 1500, standardHeaders: true, legacyHeaders: false, message: rateLimitMessage });
+const writeLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 300, standardHeaders: true, legacyHeaders: false, message: rateLimitMessage });
+// Sensitive writes (auth-adjacent, payments, AI, uploads): tighter ceiling.
+const sensitiveLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 120, standardHeaders: true, legacyHeaders: false, message: rateLimitMessage });
+// NOTE: inside app.use("/api", ...) req.path has the mount prefix stripped.
+const SENSITIVE_RE = /^\/(ai|payments|orders|uploads)\b/;
+app.use("/api", (req, res, next) => {
+  if (req.method !== "GET" && SENSITIVE_RE.test(req.path)) return sensitiveLimiter(req, res, next);
+  return (req.method === "GET" ? readLimiter : writeLimiter)(req, res, next);
+});
 
 app.get("/", (_req, res) => res.json({ status: "ok", service: "Ponno-Bazar.com API", health: "/health" }));
 app.get("/health", async (_req, res) => {
