@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { authenticateJWT, requireAdmin, requireSeller } from "../lib/auth.js";
+import { authenticateJWT, requireAdmin } from "../lib/auth.js";
 import { getDb } from "../lib/db.js";
 import { asyncHandler, notify, parseObjectId, userFilter } from "../lib/helpers.js";
 
@@ -48,12 +48,14 @@ router.patch("/admin/:id", authenticateJWT, requireAdmin, asyncHandler(async (re
   res.json({ message: `Seller application ${status}` });
 }));
 
-// Seller: get own application
-router.get("/mine", authenticateJWT, requireSeller, asyncHandler(async (req, res) => {
+// Seller: get own application (latest) + history. authenticateJWT only (not
+// requireSeller) so a rejected applicant can still read status and reapply.
+router.get("/mine", authenticateJWT, asyncHandler(async (req, res) => {
   const db = await getDb();
-  const app = await db.collection("sellerApplications").findOne({ userId: req.userId });
-  if (!app) return res.status(404).json({ error: "No seller application found" });
-  res.json({ application: app });
+  const applications = await db.collection("sellerApplications")
+    .find({ userId: req.userId }).sort({ createdAt: -1 }).toArray();
+  if (!applications.length) return res.status(404).json({ error: "No seller application found" });
+  res.json({ application: applications[0], applications });
 }));
 
 export default router;
