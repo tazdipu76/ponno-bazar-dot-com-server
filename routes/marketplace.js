@@ -37,6 +37,23 @@ reviewsRouter.post("/", authenticateJWT, requireUser, asyncHandler(async (req, r
 }));
 
 // ---------- Wishlist ----------
+// Toggle helper: rejects ADDING a listing owned by the caller (identity comes
+// from the verified JWT via req.userId, owner from the DB — never the client).
+// Removing an already-wishlisted item is always allowed (legacy cleanup).
+async function toggleWishlist(db, req, oid) {
+  const listing = await db.collection("listings").findOne({ _id: oid });
+  if (!listing) return { status: 404, body: { error: "Listing not found" } };
+  const set = new Set((req.user.wishlist || []).map(String));
+  const key = String(oid);
+  const adding = !set.has(key);
+  if (adding && String(listing.sellerId) === req.userId) {
+    return { status: 403, body: { error: "You cannot add your own product to your wishlist.", code: "OWN_PRODUCT" } };
+  }
+  adding ? set.add(key) : set.delete(key);
+  const next = [...set];
+  await db.collection("user").updateOne(userFilter(req.userId), { $set: { wishlist: next, favorites: next, updatedAt: new Date() } });
+  return { status: 200, body: { wishlist: next, favorites: next, isWishlist: adding, isFavorite: adding } };
+}
 wishlistRouter.get("/", authenticateJWT, requireUser, asyncHandler(async (req, res) => {
   const db = await getDb();
   const ids = (req.user.wishlist || req.user.favorites || []).map((f) => parseObjectId(f)).filter(Boolean);
@@ -46,11 +63,8 @@ wishlistRouter.get("/", authenticateJWT, requireUser, asyncHandler(async (req, r
 wishlistRouter.post("/:listingId", authenticateJWT, requireUser, asyncHandler(async (req, res) => {
   const oid = parseObjectId(req.params.listingId); if (!oid) return res.status(400).json({ error: "Invalid ID" });
   const db = await getDb();
-  const set = new Set((req.user.wishlist || []).map(String)); const key = String(oid); const adding = !set.has(key);
-  adding ? set.add(key) : set.delete(key);
-  const next = [...set];
-  await db.collection("user").updateOne(userFilter(req.userId), { $set: { wishlist: next, favorites: next, updatedAt: new Date() } });
-  res.json({ wishlist: next, isWishlist: adding });
+  const r = await toggleWishlist(db, req, oid);
+  res.status(r.status).json(r.body);
 }));
 wishlistRouter.get("/favorites", authenticateJWT, requireUser, asyncHandler(async (req, res) => {
   const db = await getDb();
@@ -59,10 +73,9 @@ wishlistRouter.get("/favorites", authenticateJWT, requireUser, asyncHandler(asyn
 }));
 wishlistRouter.post("/favorites/:id", authenticateJWT, requireUser, asyncHandler(async (req, res) => {
   const oid = parseObjectId(req.params.id); if (!oid) return res.status(400).json({ error: "Invalid ID" });
-  const db = await getDb(); const set = new Set((req.user.wishlist || []).map(String)); const key = String(oid); const adding = !set.has(key);
-  adding ? set.add(key) : set.delete(key); const next = [...set];
-  await db.collection("user").updateOne(userFilter(req.userId), { $set: { wishlist: next, favorites: next, updatedAt: new Date() } });
-  res.json({ wishlist: next, favorites: next, isFavorite: adding });
+  const db = await getDb();
+  const r = await toggleWishlist(db, req, oid);
+  res.status(r.status).json(r.body);
 }));
 
 // ---------- Notifications ----------
@@ -113,7 +126,8 @@ analyticsRouter.get("/seller", authenticateJWT, requireSeller, asyncHandler(asyn
     monthly(db, "orders", { sellerId: req.userId, paymentStatus: "paid" }),
   ]);
   const pendingShipments = await db.collection("orders").countDocuments({ sellerId: req.userId, status: "confirmed" });
-  res.json({ totalListings: total, activeListings: active, pendingListings: pending, soldListings: sold, totalOrders: orders, totalRevenue: revenue[0]?.total || 0, pendingShipments, monthlySales });
+  const recentOrders = await db.collection("orders").find(m).sort({ createdAt: -1 }).limit(5).toArray();
+  res.json({ totalListings: total, activeListings: active, pendingListings: pending, soldListings: sold, totalOrders: orders, totalRevenue: revenue[0]?.total || 0, pendingShipments, monthlySales, recentOrders });
 }));
 analyticsRouter.get("/user", authenticateJWT, requireUser, asyncHandler(async (req, res) => {
   const db = await getDb();
@@ -129,6 +143,16 @@ adminRouter.get("/orders", asyncHandler(async (req, res) => {
   const db = await getDb(); const q = {};
   if (req.query.status) q.status = req.query.status;
   if (req.query.paymentStatus) q.paymentStatus = req.query.paymentStatus;
+  if (req.query.sellerId) q.sellerId = String(req.query.sellerId);
+  if (req.query.buyerId) q.buyerId = String(req.query.buyerId);
+  if (req.query.from || req.query.to) {
+    q.createdAt = {};
+    const from = req.query.from ? new Date(req.query.from) : null;
+    const to = req.query.to ? new Date(req.query.to) : null;
+    if (from && !Number.isNaN(from.getTime())) q.createdAt.$gte = from;
+    if (to && !Number.isNaN(to.getTime())) q.createdAt.$lte = to;
+    if (!Object.keys(q.createdAt).length) delete q.createdAt;
+  }
   if (req.query.search) q.$or = [{ _id: req.query.search }, { buyerEmail: { $regex: escapeRegex(req.query.search), $options: "i" } }, { listingTitle: { $regex: escapeRegex(req.query.search), $options: "i" } }];
   const orders = await db.collection("orders").find(q).sort({ createdAt: -1 }).limit(200).toArray();
   res.json({ orders });
