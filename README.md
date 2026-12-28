@@ -26,6 +26,29 @@ Express 5 API for Ponno-Bazar.com (transformed from PizzaHub, reusing JWT/JWKS a
 ## Payments (no webhooks)
 Checkout: backend reads listing price from MongoDB, creates pending order + payment record, creates Stripe session (metadata orderId/listingId/buyerId/sellerId/amount/currency, `client_reference_id`=orderId, customer email from JWT user). Verify: `POST /api/payments/verify` re-retrieves the session, checks paid status, amount in cents vs order, currency, and buyer ownership; updates pending payment → paid idempotently (unique `stripeSessionId`), order → `confirmed`/`paid`. No webhook routes or secrets.
 
+## Live Site
+- Server: TBD (Vercel) — set CORS origins + `AUTH_JWKS_URL` to the deployed client in production.
+
+## Test Credentials
+Create accounts via the client `/signup` page:
+| Role | How to obtain |
+|------|---------------|
+| Admin | Create account → promote to `admin` in MongoDB `user` collection, or via Admin → Users → Promote (only admins can access `/dashboard/admin`) |
+| User (Buyer) | Create account selecting "Buy" — active immediately |
+| Seller | Create account selecting "Sell" (status `pending`) → Admin approves at `/dashboard/admin/sellers` → status `approved` |
+
+## Live Site
+- Server: https://ponno-bazar-dot-com-server.vercel.app
+- Health check: https://ponno-bazar-dot-com-server.vercel.app/health
+
+## Test Credentials
+Create accounts via the client `/signup` page:
+| Role | How to obtain |
+|------|---------------|
+| Admin | Create account → promote to `admin` in MongoDB `user` collection |
+| User (Buyer) | Create account selecting "Buy" — active immediately |
+| Seller | Create account selecting "Sell" (status `pending`) → Admin approves |
+
 ## Setup
 ```bash
 cp .env.example .env   # PORT, MONGODB_URI, MONGODB_DATABASE, CLIENT_URL/FRONTEND_URL, AUTH_JWKS_URL, STRIPE_SECRET_KEY, IMGBB_API_KEY, optional GEMINI_API_KEY
